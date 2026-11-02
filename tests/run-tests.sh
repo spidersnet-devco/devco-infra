@@ -230,7 +230,8 @@ case "$1 $2" in
   "company list") echo '[{"id":"c1"}]' ;;
   "agent list") echo '[{"id":"A-PYRO","name":"pyro","adapterType":"hermes_local","status":"idle"},{"id":"A-REV","name":"Reviewer","adapterType":"codex_local","status":"idle"}]' ;;
   "agent get") echo '{"id":"'"$3"'","status":"idle"}' ;;
-  "issue get") case "${FAKE_STATE:-escalated}" in
+  "issue get") [[ "$3" == NOPE ]] && { echo '{}'; exit 1; }
+    case "${FAKE_STATE:-escalated}" in
       parked) echo '{"id":"I1","identifier":"SPI-12","title":"Backend","status":"in_progress","statusVersion":13,"assigneeAgentId":"A-REV","assigneeUserId":null,"checkoutRunId":null,"executionRunId":null,"executionState":{"changesRequestedCount":0,"currentParticipant":{"type":"agent","userId":null,"agentId":"A-REV"},"returnAssignee":{"type":"agent","agentId":"A-PYRO"}}}' ;;
       done) echo '{"id":"I1","identifier":"SPI-11","title":"Brand","status":"done","statusVersion":9,"assigneeAgentId":"A-REV","assigneeUserId":null,"executionState":null}' ;;
       *) echo '{"id":"I1","identifier":"SPI-12","title":"Backend","status":"in_review","statusVersion":10,"assigneeAgentId":null,"assigneeUserId":"U1","checkoutRunId":null,"executionRunId":"R-EXEC","executionState":{"changesRequestedCount":3,"currentParticipant":{"type":"user","userId":"U1","agentId":null},"returnAssignee":{"type":"agent","agentId":"A-PYRO"}}}' ;;
@@ -246,7 +247,18 @@ case "$1 $2" in
 esac
 EOF
 printf '#!/usr/bin/env bash\necho "hermes $* HERMES_HOME=$HERMES_HOME" >> "$FAKE_LOG"\n' > "$DV/bin/hermes"
+# fake curl: only the wake-diagnostics GET answers (devco why); anything else fails like a down server
+cat > "$DV/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+echo "curl $*" >> "$FAKE_LOG"
+case "$*" in
+  *"/api/issues/I1/diagnostics/wakes"*) [[ "$*" == *"Authorization: Bearer T0K"* ]] || exit 22
+    echo '{"issue":{"id":"I1","identifier":"SPI-12"},"diagnosis":"The most recent wake for SPI-12 is deferred.","events":[{"kind":"wake_request","agentId":"A-REV","source":"assignment","reason":"other","status":"deferred_issue_execution","coalescedCount":0,"runId":null,"requestedAt":"2026-11-02T02:56:10.000Z","claimedAt":null,"finishedAt":null,"failureClass":null},{"kind":"activity","action":"issue.tree_hold_wakeup_deferred","createdAt":"2026-11-02T02:50:00.000Z"},{"kind":"wake_request","agentId":"A-PYRO","source":"assignment","reason":"issue_assigned","status":"completed","coalescedCount":2,"runId":"R1","requestedAt":"2026-11-02T02:30:00.000Z","claimedAt":"2026-11-02T02:30:01.000Z","finishedAt":"2026-11-02T02:55:00.000Z","failureClass":null}]}' ;;
+  *) exit 7 ;;
+esac
+EOF
 chmod +x "$DV/bin"/*
+mkdir -p "$DV/home/.paperclip"; echo '{"credentials":{"http://x":{"token":"T0K"}}}' > "$DV/home/.paperclip/auth.json"
 printf 'DEVCO_USER=geoff\nPAPERCLIP_URL=http://x\nMODEL_GATEWAY_URL=http://g/v1\nDEVCO_INFRA_DIR="%s"\nDEVCO_BIN="%s"\n' "$ROOT" "$DV/optbin" > "$DV/devco.env"
 sed "s|source /opt/devco/devco.env|source $DV/devco.env|" "$ROOT/bin/devco" > "$DV/devco"
 export FAKE_LOG="$DV/log"
@@ -258,6 +270,8 @@ check "unstick refuses a task with a live run unless --cancel-runs, then cancels
 check "unstick (escalated) refuses --to someone else with in_progress, allows it with --status in_review" bash -c "reset_fake; ! $DVC unstick SPI-12 --yes --to reviewer >/dev/null 2>&1 && ! grep -q 'issue update' '$FAKE_LOG' && reset_fake && $DVC unstick SPI-12 --yes --to reviewer --status in_review --comment hi >/dev/null && grep -q -- 'issue update I1 --status in_review --assignee-agent-id A-REV --comment hi' '$FAKE_LOG' && ! grep -q hermes '$FAKE_LOG' && ! $DVC unstick SPI-12 --yes --to nobody >/dev/null 2>&1"
 check "unstick (stage held by the Reviewer): default is to wake the Reviewer back into review" bash -c "reset_fake; out=\$(FAKE_STATE=parked $DVC unstick SPI-12 --dry-run) && grep -q 'status in_review, assignee Reviewer' <<<\"\$out\" && grep -q 'holds the review stage' <<<\"\$out\" && reset_fake && FAKE_STATE=parked $DVC unstick SPI-12 --yes >/dev/null && grep -q -- 'issue update I1 --status in_review --assignee-agent-id A-REV' '$FAKE_LOG' && ! grep -q hermes '$FAKE_LOG'"
 check "unstick refuses a done task" bash -c "reset_fake; ! FAKE_STATE=done $DVC unstick SPI-11 --yes >/dev/null 2>&1 && ! grep -q 'issue update' '$FAKE_LOG'"
+check "why: asks the wake-diagnostics endpoint as the board, names agents, flags a parked wake with nothing live, counts tree holds" bash -c "reset_fake; out=\$(FAKE_STATE=parked $DVC why SPI-12) && grep -q 'Paperclip says: The most recent wake for SPI-12 is deferred' <<<\"\$out\" && grep -qE '02:56:10Z +Reviewer +deferred_issue_execution +via assignment/other' <<<\"\$out\" && grep -qE 'pyro +completed .*\(\+2 merged\).*done 2026-11-02 02:55:00' <<<\"\$out\" && grep -q 'plus 1 wake(s) deferred by an issue-tree hold' <<<\"\$out\" && grep -q \"hand-off was lost. 'devco unstick SPI-12'\" <<<\"\$out\" && grep -q 'review stage: participant Reviewer, 0 agent round(s), returns to pyro' <<<\"\$out\" && grep -q 'curl .*Authorization: Bearer T0K .*/api/issues/I1/diagnostics/wakes' '$FAKE_LOG'"
+check "why: no hint while a run is live; refuses without a ticket, an unknown ticket, or a board login" bash -c "reset_fake; out=\$(FAKE_STATE=parked FAKE_LIVE=1 $DVC why SPI-12) && ! grep -q 'hand-off was lost' <<<\"\$out\" && grep -q 'live runs: 1' <<<\"\$out\" && ! $DVC why >/dev/null 2>&1 && ! $DVC why --dry-run >/dev/null 2>&1 && ! $DVC why NOPE >/dev/null 2>&1 && ! HOME='$DV/nohome' PATH='$DV/bin:$PATH' bash '$DV/devco' why SPI-12 >/dev/null 2>&1"
 check "install-bin: unknown flag is refused; --dry-run lists review-verdict.sh as missing and creates nothing" bash -c "! $DVC install-bin --dryrun >/dev/null 2>&1 && [ -z \"\$(ls -A '$DV/optbin')\" ] && out=\$($DVC install-bin --dry-run) && grep -q 'install  review-verdict.sh' <<<\"\$out\" && grep -q 'install  devco' <<<\"\$out\" && [ -z \"\$(ls -A '$DV/optbin')\" ]"
 check "install-bin installs every script install-paperclip.sh installs, plus agents/ and routines/" bash -c "$DVC install-bin >/dev/null && [ -x '$DV/optbin/review-verdict.sh' ] && [ -x '$DV/optbin/devco' ] && [ -x '$DV/optbin/hermes-run' ] && [ -f '$DV/optbin/agents/reviewer/AGENTS.md' ] && [ -x '$DV/optbin/routines/qa-run.sh' ] && cmp -s '$ROOT/03-paperclip/routines/review-verdict.sh' '$DV/optbin/review-verdict.sh'"
 check "reviewer is told to stop with status in_review when the verdict script is missing" grep -q 'If it fails or is missing, stop' "$ROOT/03-paperclip/agents/reviewer/AGENTS.md"

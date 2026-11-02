@@ -301,6 +301,9 @@ model is resident, or drop `coder-fast` to `--parallel 2`.
 - `devco status` on the box: gateway, Paperclip agents and their models, Hermes
   profiles, logins, mirror, lockdown state, whether `/opt/devco/bin` and the agents'
   instructions match this repo, and tasks waiting on you. `devco logs gateway|paperclip|bootstrap`.
+- `devco why SPI-12` when a task sits with an agent and nothing runs: Paperclip's own
+  account of the recent wake requests for it and what became of each (parked behind a
+  run, skipped, merged, failed). Read that before touching anything.
 - `devco unstick SPI-12` when a task is stranded (nobody assigned, a review escalated to
   you, stale cards, an agent that never picks it up): it shows the state and the plan,
   then resets the task as the board and waits for the agent's run. `--dry-run` first.

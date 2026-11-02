@@ -4,6 +4,9 @@
 #
 #   devco status            everything at a glance: gateway, Paperclip, Hermes, logins, mirror,
 #                           installed scripts vs the repo, agent instructions, tasks waiting on you
+#   devco why <ticket>      why the assignee was or was not woken, in Paperclip's own words
+#                           (its wake-diagnostics endpoint): the recent wake requests and what
+#                           became of each — deferred, skipped, coalesced, failed, completed
 #   devco unstick <ticket>  reset a stranded task through the API: stale cards and recovery actions,
 #                           execution locks, assignee, status, then make sure the agent's run starts
 #                           (--to <agent>, --status, --comment, --cancel-runs, --dry-run, --yes)
@@ -29,6 +32,9 @@ BIN="${DEVCO_BIN:-/opt/devco/bin}"                                   # where the
 REPO="${DEVCO_INFRA_DIR:-/home/${DEVCO_USER}/devco-infra}"           # the checkout they are installed from
 PC() { paperclipai "$@" --api-base "$PAPERCLIP_URL"; }   # --api-base is a per-command option, so it goes last
 company_id() { PC company list --json 2>/dev/null | jq -r '.[0].id // empty'; }
+board_token() {  # the CLI's board login, for the few API calls the CLI has no command for
+  jq -r --arg b "${PAPERCLIP_URL%/}" '.credentials[$b].token // empty' "$HOME/.paperclip/auth.json" 2>/dev/null || true
+}
 agent_ids_by_names() {  # agent_ids_by_names <company> <name>...
   local cid="$1"; shift
   PC agent list --company-id "$cid" --json 2>/dev/null | jq -r --argjson names "$(printf '%s\n' "$@" | jq -R . | jq -s .)" '.[] | select(.name as $n | $names | index($n)) | .id'
@@ -149,6 +155,52 @@ the board (three agent rounds) goes back to the engineer with in_progress, the b
 resets Paperclip's round counter; otherwise the return assignee or current agent gets in_progress.
 Connection cards cannot be cancelled by the board; they expire when the assignee changes.
 EOF
+}
+
+cmd_why() {  # devco why <ticket> — Paperclip's own account of the task's recent wakes
+  # GET /api/issues/:id/diagnostics/wakes (board only; no CLI command for it). A hand-back made
+  # from inside a run cannot start the next agent at once — the task is still locked by the run
+  # that made it — so Paperclip parks that wake as deferred_issue_execution and promotes it when
+  # the run ends. When the promotion is missed, the task sits "in review" with nobody running
+  # and nothing retries: this is where that shows.
+  local ref="${1:-}"
+  [[ -n "$ref" && "$ref" != -* ]] || { echo "devco why <ticket>"; return 2; }
+  local cid; cid="$(company_id)"; [[ -n "$cid" ]] || { echo "devco: Paperclip CLI not logged in"; return 1; }
+  local issue; issue="$(PC issue get "$ref" --json 2>/dev/null)" && [[ -n "$(jq -r '.id // empty' <<<"$issue")" ]] || { echo "devco: no issue '$ref'"; return 1; }
+  local tok; tok="$(board_token)"
+  [[ -n "$tok" ]] || { echo "devco: no board token in ~/.paperclip/auth.json (paperclipai auth login --api-base $PAPERCLIP_URL)"; return 1; }
+  local id ident agents diag live
+  id="$(jq -r .id <<<"$issue")"; ident="$(jq -r .identifier <<<"$issue")"
+  agents="$(PC agent list --company-id "$cid" --json 2>/dev/null)" || agents='[]'
+  diag="$(curl -fsS -m 10 -H "Authorization: Bearer $tok" "$PAPERCLIP_URL/api/issues/$id/diagnostics/wakes")" \
+    || { echo "devco: GET /api/issues/$id/diagnostics/wakes failed (is the CLI login still valid? paperclipai auth whoami)"; return 1; }
+  live="$(PC issue live-runs "$id" --json 2>/dev/null | jq -c '[.[] | {agentId, status}]' 2>/dev/null || echo '[]')"
+
+  echo "$ident  $(jq -r '.title[0:70]' <<<"$issue")"
+  jq -r --argjson agents "$agents" --argjson live "$live" '
+    def who: . as $i | ($agents[] | select(.id==$i) | .name) // (if $i == null then "-" else $i[0:8] end);
+    "  status \(.status) (v\(.statusVersion // "?"))   agent: \(.assigneeAgentId | who)   board user: \(.assigneeUserId // "-")",
+    "  review stage: participant \(if .executionState.currentParticipant.type == "user" then "the board" else (.executionState.currentParticipant.agentId | who) end), \(.executionState.changesRequestedCount // 0) agent round(s), returns to \(.executionState.returnAssignee.agentId | who)",
+    "  locks: checkout \(.checkoutRunId // "-")  execution \(.executionRunId // "-")   live runs: \($live | length)\($live | map("  [\(.status) \(.agentId | who)]") | join(""))"
+  ' <<<"$issue"
+  echo "  Paperclip says: $(jq -r '.diagnosis // .likelyReason // "nothing (no wake rows for this task in the lookback window)"' <<<"$diag")"
+  echo "  wakes, newest first (who was asked to run, and what became of the request):"
+  jq -r --argjson agents "$agents" '
+    def who: . as $i | ($agents[] | select(.id==$i) | .name) // (if $i == null then "?" else $i[0:8] end);
+    def t: if . == null then "-" else (.[0:19] | sub("T"; " ")) end;
+    [.events[]? | select(.kind=="wake_request")][0:12][]
+    | "    \(.requestedAt | t)Z  \(.agentId | who | .[0:18] | . + (" " * (18 - length)))  \(.status | . + (" " * (26 - length)))  via \(.source)/\(.reason // "?")\(if .coalescedCount > 0 then "  (+\(.coalescedCount) merged)" else "" end)\(if .failureClass then "  \(.failureClass)" else "" end)  done \(.finishedAt | t)"
+  ' <<<"$diag" | sed 's/ *$//'
+  local holds; holds="$(jq -r '[.events[]? | select(.kind=="activity" and .action=="issue.tree_hold_wakeup_deferred")] | length' <<<"$diag" 2>/dev/null || echo 0)"
+  (( holds )) && echo "  plus $holds wake(s) deferred by an issue-tree hold (a paused parent subtree)"
+  local latest; latest="$(jq -r '[.events[]? | select(.kind=="wake_request")][0].status // ""' <<<"$diag")"
+  echo "  reading it: deferred_issue_execution = parked behind the run that held the task, promoted when it ends;"
+  echo "              skipped = Paperclip declined it (blocked by dependencies, a tree hold, a paused agent);"
+  echo "              coalesced = merged into a run already going;  failed = the agent could not be invoked"
+  echo "              (paused, terminated or an invalid reporting chain);  queued/claimed = about to run."
+  if [[ "$latest" == "deferred_issue_execution" ]] && [[ "$(jq length <<<"$live")" == 0 ]]; then
+    echo "  => parked with no run live: the hand-off was lost. 'devco unstick $ident' puts it back in motion."
+  fi
 }
 
 cmd_unstick() {
@@ -350,7 +402,7 @@ cmd_pause_resume() {  # pause|resume
 cmd_retry() {  # re-run Paperclip's harness check for agents it paused after a failed check
   local cid tok
   cid="$(company_id)"; [[ -n "$cid" ]] || { echo "devco: Paperclip CLI not logged in"; exit 1; }
-  tok="$(jq -r --arg b "${PAPERCLIP_URL%/}" '.credentials[$b].token // empty' "$HOME/.paperclip/auth.json" 2>/dev/null || true)"
+  tok="$(board_token)"
   PC agent list --company-id "$cid" --json | jq -r '.[] | select(.lifecycleError != null or .lifecycleState=="verifying") | "\(.id) \(.name)"' | while read -r id name; do
     [[ -n "$id" ]] || continue
     curl -fsS -X POST "$PAPERCLIP_URL/api/agents/$id/lifecycle/retry" ${tok:+-H "Authorization: Bearer $tok"} >/dev/null && echo "  retrying $name" || echo "  retry failed for $name"
@@ -398,6 +450,7 @@ cmd_logs() {
 
 case "${1:-}" in
   status)       cmd_status ;;
+  why)          shift; cmd_why "$@" ;;
   unstick)      shift; cmd_unstick "$@" ;;
   install-bin)  shift; cmd_install_bin "$@" ;;
   pause)        cmd_pause_resume pause ;;

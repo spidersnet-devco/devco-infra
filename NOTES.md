@@ -199,6 +199,22 @@ Paste `devco versions` here after each phase, with the date.
   assignee or current agent. `--dry-run` first. Done/cancelled tasks are refused.
   Also seen, not fixed: every Codex run first tries `python` (exit 127) before `python3`; the
   Watchdog re-ran three times in five minutes on PR #5 while the Reviewer was parked.
+  (e) **A hand-back that woke nobody** (SPI-12, 02:56Z the same night, right after the re-wiring):
+  pyro's run PATCHed the task to `in_review` with "QA: PASS" (without committing its fix — it was
+  still the un-wired run); Paperclip moved the task to the Reviewer, and no Reviewer run followed.
+  How that wake works, from Paperclip's source (`routes/issues.ts` → `buildExecutionStageWakeup`,
+  `heartbeat/queue.ts`, `modules/wake-queue`): a hand-back made from inside a run cannot start the
+  reviewer at once, because the task is still locked by the run that made it, so the reviewer's wake
+  is parked as `deferred_issue_execution` and promoted when that run releases the task. The
+  promotion drains the parked wakes and can drop one: the agent not invokable at that moment
+  (paused, terminated, mid-update, invalid reporting chain → `failed`), a subtree pause hold
+  (`cancelled`), or the release never running because the engineer's run did not end cleanly. There
+  is no sweeper for a plain execution-stage wake (only comment/interaction wakes get retried), so a
+  dropped one stays dropped until a human acts. Reviews are exempt from the re-wake throttle, so
+  that is not it. Which of these happened is in `GET /api/issues/:id/diagnostics/wakes`, Paperclip's
+  own "why was the assignee (not) woken" endpoint — now `devco why <ticket>`, which prints its
+  `diagnosis` and the recent wake rows with their fate; a parked wake with no run live is the "lost
+  hand-off" case and `devco unstick` (a board PATCH, which wakes directly) is the fix.
 
 ## Things to check after the first week
 
